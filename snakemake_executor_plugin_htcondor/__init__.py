@@ -1,6 +1,6 @@
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import List, Any, AsyncGenerator, Optional, Dict, Callable
+from typing import List, Any, AsyncGenerator, Optional, Dict, Callable, Set
 import time
 from snakemake_interface_executor_plugins.executors.base import SubmittedJobInfo
 from snakemake_interface_executor_plugins.executors.remote import RemoteExecutor
@@ -119,6 +119,17 @@ class ExecutorSettings(ExecutorSettingsBase):
             "required": False,
         },
     )
+    remove_held_on_timeout: Optional[bool] = field(
+        default=True,
+        metadata={
+            "help": "Remove a held job from the HTCondor queue (condor_rm) when the "
+            "Executor treats it as failed, i.e. once --htcondor-held-timeout has "
+            "passed, so that Snakemake alone decides what happens next (e.g. a "
+            "resubmission with --retries). Set to False to keep failed held jobs "
+            "in the queue. Default is True.",
+            "required": False,
+        },
+    )
 
 
 # Required:
@@ -206,6 +217,8 @@ class Executor(RemoteExecutor):
             held_timeout = DEFAULT_HELD_TIMEOUT_SECONDS
         self._held_timeout = held_timeout
         self._validate_held_timeout()
+        remove_held = self.workflow.executor_settings.remove_held_on_timeout
+        self._remove_held_on_timeout = True if remove_held is None else remove_held
 
         # Track when the workflow started for efficient condor_history queries.
         # We use this with the -since option to avoid scanning the entire history.
@@ -1515,6 +1528,31 @@ class Executor(RemoteExecutor):
             )
             return None
 
+    def _remove_held_job(self, cluster_id: int) -> None:
+        """
+        Remove a held job from the queue once the Executor has failed it.
+
+        Does nothing if --htcondor-remove-held-on-timeout is False. The job's
+        last event (its abort) is then skipped by _drain_unified_log, as the job
+        is no longer tracked. A failure to remove is logged as a warning: the job
+        has already been reported as failed, so the workflow goes on either way.
+
+        Args:
+            cluster_id: The HTCondor ClusterId of the held job
+        """
+        if not self._remove_held_on_timeout:
+            return
+        try:
+            htcondor.Schedd().act(
+                htcondor.JobAction.Remove,
+                f"{cluster_id}.0",
+                reason="Held past the Snakemake held timeout",
+            )
+            self.__dict__.setdefault("_removed_held_clusters", set()).add(cluster_id)
+            self.logger.info(f"Removed held HTCondor job {cluster_id} from the queue.")
+        except htcondor.HTCondorException as e:
+            self.logger.warning(f"Failed to remove held HTCondor job {cluster_id}: {e}")
+
     def _cleanup_job_tracking(self, cluster_id: int) -> None:
         """
         Clean up tracking data structures for a completed/failed job.
@@ -2001,6 +2039,7 @@ class Executor(RemoteExecutor):
                     msg=f"Job {current_job.job.jobid} with HTCondor Cluster ID "
                     f"{cluster_id} is held: {hold_reason}",
                 )
+                self._remove_held_job(cluster_id)
                 self._cleanup_job_tracking(cluster_id)
                 return None
             elif held_since is not None:
@@ -2014,6 +2053,7 @@ class Executor(RemoteExecutor):
                         f"{cluster_id} has been held for {elapsed / 3600:.1f} hours "
                         f"(timeout: {timeout_hours:.1f} hours). Hold reason: {hold_reason}",
                     )
+                    self._remove_held_job(cluster_id)
                     self._cleanup_job_tracking(cluster_id)
                     return None
                 else:
@@ -2199,6 +2239,11 @@ class Executor(RemoteExecutor):
         # Initialize the per-instance buffer defensively in case this method wins
         # that race. setdefault also ensures __post_init__ preserves this object.
         event_logs: Dict[int, list] = self.__dict__.setdefault("_event_logs", {})
+        # Held jobs this Executor removed after failing them: their abort event
+        # is the last one and nobody reads it, so it is dropped, not buffered
+        removed_held: Set[int] = self.__dict__.setdefault(
+            "_removed_held_clusters", set()
+        )
 
         # Get the event log
         event_log = self._get_job_event_log()
@@ -2210,6 +2255,10 @@ class Executor(RemoteExecutor):
         # Get and organized all new events by their cluster_id
         for event in event_log.events(stop_after=0):
             clusterid = event.cluster
+            if clusterid in removed_held:
+                if event.type == JobEventType.JOB_ABORTED:
+                    removed_held.discard(clusterid)
+                continue
             if clusterid not in event_logs:
                 # Initialize
                 event_logs[clusterid] = []

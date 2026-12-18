@@ -8,9 +8,15 @@ and interprets job states, replacing the previous schedd query-based approach.
 import pytest
 import time
 from pathlib import Path
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 from htcondor2 import JobEventType
-from snakemake_executor_plugin_htcondor import Executor, JobStatus, JobState
+import snakemake_executor_plugin_htcondor as plugin
+from snakemake_executor_plugin_htcondor import (
+    Executor,
+    ExecutorSettings,
+    JobStatus,
+    JobState,
+)
 
 
 # ---------------------------------------------------------------------------
@@ -724,6 +730,97 @@ class TestReportAndResolveJobState:
         )
         assert result is None
         executor.report_job_error.assert_called_once()
+
+
+# ---------------------------------------------------------------------------
+# Removing held jobs once they are failed
+# ---------------------------------------------------------------------------
+class TestRemoveHeldOnTimeout:
+    """Verify that a held job the Executor fails is removed only when asked."""
+
+    @pytest.fixture
+    def executor(self, tmp_path):
+        ex = make_mock_executor(temp_dir=tmp_path, _held_timeout=3600)
+        for name in ("_report_and_resolve_job_state", "_remove_held_job"):
+            setattr(ex, name, getattr(Executor, name).__get__(ex, Executor))
+        ex.report_job_error = Mock()
+        return ex
+
+    @pytest.fixture
+    def job_info(self):
+        info = Mock()
+        info.external_jobid = 42
+        info.job.jobid = 7
+        return info
+
+    @staticmethod
+    def held(seconds_ago):
+        return JobState(
+            status=JobStatus.HELD,
+            hold_reason="Memory limit exceeded",
+            held_since=time.time() - seconds_ago,
+        )
+
+    def test_removed_past_timeout_when_enabled(self, executor, job_info):
+        executor._remove_held_on_timeout = True
+        with patch.object(plugin.htcondor, "Schedd") as schedd:
+            result = executor._report_and_resolve_job_state(job_info, self.held(7200))
+        assert result is None
+        executor.report_job_error.assert_called_once()
+        action, job_spec = schedd.return_value.act.call_args.args
+        assert action == plugin.htcondor.JobAction.Remove
+        assert job_spec == "42.0"
+
+    def test_removed_with_zero_timeout_when_enabled(self, executor, job_info):
+        executor._held_timeout = 0
+        executor._remove_held_on_timeout = True
+        with patch.object(plugin.htcondor, "Schedd") as schedd:
+            executor._report_and_resolve_job_state(job_info, self.held(0))
+        schedd.return_value.act.assert_called_once()
+
+    def test_kept_when_disabled(self, executor, job_info):
+        executor._remove_held_on_timeout = False
+        with patch.object(plugin.htcondor, "Schedd") as schedd:
+            result = executor._report_and_resolve_job_state(job_info, self.held(7200))
+        assert result is None
+        schedd.assert_not_called()
+
+    def test_kept_within_timeout(self, executor, job_info):
+        executor._remove_held_on_timeout = True
+        with patch.object(plugin.htcondor, "Schedd") as schedd:
+            result = executor._report_and_resolve_job_state(job_info, self.held(60))
+        assert result is job_info
+        schedd.assert_not_called()
+
+    def test_remove_failure_is_a_warning(self, executor, job_info):
+        executor._remove_held_on_timeout = True
+        with patch.object(plugin.htcondor, "Schedd") as schedd:
+            schedd.return_value.act.side_effect = plugin.htcondor.HTCondorException(
+                "schedd unreachable"
+            )
+            result = executor._report_and_resolve_job_state(job_info, self.held(7200))
+        assert result is None
+        executor.report_job_error.assert_called_once()
+        assert "schedd unreachable" in executor.logger.warning.call_args.args[0]
+
+    def test_removal_is_the_default(self):
+        assert ExecutorSettings().remove_held_on_timeout is True
+
+    def test_drain_drops_the_abort_of_a_removed_job(self, executor, job_info):
+        executor._remove_held_on_timeout = True
+        with patch.object(plugin.htcondor, "Schedd"):
+            executor._report_and_resolve_job_state(job_info, self.held(7200))
+        assert executor._removed_held_clusters == {42}
+
+        abort = make_event(JobEventType.JOB_ABORTED, cluster_id=42)
+        other = make_event(JobEventType.SUBMIT, cluster_id=43)
+        executor._unified_event_log_reader = Mock()
+        executor._unified_event_log_reader.events = Mock(return_value=[abort, other])
+        executor._drain_unified_log()
+
+        assert 42 not in executor._event_logs
+        assert executor._event_logs[43] == [other]
+        assert executor._removed_held_clusters == set()
 
 
 # ---------------------------------------------------------------------------
